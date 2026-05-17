@@ -1,3 +1,21 @@
+/*
+error: 2020-11-25T08:59:11+00:00 while parsing:
+"C:\Temp\export\activities\4388491447.gpx"
+
+error: 2020-11-25T08:59:11+00:00 while parsing:
+"C:\Temp\export\activities\4388491447.gpx"
+
+error: Missing trk element while parsing:
+"C:\Temp\export\activities\18168000312.gpx"
+
+error: Output file already exists, skipping
+"C:\Temp\export\activities\2025-10-17 Afternoon Ride.kml" while parsing:
+"C:\Temp\export\activities\16170876503.gpx"
+
+error: Output file already exists, skipping
+"C:\Temp\export\activities\2025-08-14 Evening Ride.kml" while parsing:
+"C:\Temp\export\activities\15460189056.gpx"
+*/
 #include <SDKDDKVer.h>
 
 #include <atomic>
@@ -72,6 +90,7 @@ Coordinates ParseCoordinates(const tinyxml2::XMLElement& track) {
   }
 
   Coordinates coordinates;
+  coordinates.reserve(segment->ChildElementCount("trkpt"));
   for (const tinyxml2::XMLElement* point = segment->FirstChildElement("trkpt");
        point; point = point->NextSiblingElement("trkpt")) {
     const tinyxml2::XMLAttribute* lat = point->FindAttribute("lat");

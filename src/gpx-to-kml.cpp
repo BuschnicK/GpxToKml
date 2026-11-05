@@ -286,11 +286,16 @@ int main(int argc, char** argv) {
         "Input directory containing GPX files.")(
         "output_dir", boost::program_options::value<std::string>(),
         "Output directory for KML results. Defaults to input_dir.");
+    boost::program_options::positional_options_description positional_options;
+    positional_options.add("input_dir", 1);
 
     boost::program_options::variables_map flags;
-    boost::program_options::store(boost::program_options::parse_command_line(
-                                      argc, argv, flags_description),
-                                  flags);
+    boost::program_options::store(
+        boost::program_options::command_line_parser(argc, argv)
+            .options(flags_description)
+            .positional(positional_options)
+            .run(),
+        flags);
     boost::program_options::notify(flags);
 
     if (flags.count("help") || flags.empty()) {

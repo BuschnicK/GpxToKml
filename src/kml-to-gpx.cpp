@@ -1,24 +1,3 @@
-/*
-Self hosted Open Elevation API:
-https://open-elevation.com/
-https://www.opentopodata.org/ <- use this
-
-Copernicus global dataset (only allows partial downloads):
-https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM
-
-Swiss local:
-https://www.swisstopo.admin.ch/en/height-model-swissalti3d
-
-Some GPS tracks come without timestamps ;-/
-
-Doesn't fit on Raspberry pi:
-df -h /
-Filesystem      Size  Used Avail Use% Mounted on
-/dev/mmcblk0p2   15G  8.2G  5.2G  61% /
-
-Install on windows instead.
-*/
-
 #include <SDKDDKVer.h>
 
 #include <atomic>
@@ -29,9 +8,10 @@ Install on windows instead.
 #include <iomanip>
 #include <iostream>
 #include <mutex>
+#include <span>
 #include <sstream>
-#include <string>
 #include <string_view>
+#include <string>
 #include <syncstream>
 #include <thread>
 #include <vector>
@@ -39,6 +19,11 @@ Install on windows instead.
 #include "boost/algorithm/string/case_conv.hpp"
 #include "boost/algorithm/string/trim.hpp"
 #include "boost/asio.hpp"
+#include "boost/asio/connect.hpp"
+#include "boost/asio/ip/tcp.hpp"
+#include "boost/beast/core.hpp"
+#include "boost/beast/http.hpp"
+#include "boost/beast/version.hpp"
 #include "boost/filesystem.hpp"
 #include "boost/format.hpp"
 #include "boost/lexical_cast.hpp"
@@ -151,6 +136,56 @@ void WriteFile(std::string_view name, const std::tm& time,
 }
 */
 
+std::string ReadElevation(const std::span<Coordinate> coordinates) {
+  boost::asio::io_context io_context;
+  boost::asio::ip::tcp::resolver resolver(io_context);
+  boost::beast::tcp_stream stream(io_context);
+  stream.connect(resolver.resolve("localhost", "5000"));
+  boost::beast::http::request<boost::beast::http::string_body> request{
+      boost::beast::http::verb::get, "", 11};
+  request.set(boost::beast::http::field::host, "localhost");
+  boost::beast::flat_buffer buffer;
+  boost::beast::http::response<boost::beast::http::dynamic_body> response;
+  std::ostringstream request_string;
+  request_string << "/v1/global?locations=";
+  for (const Coordinate& coordinate : coordinates) {
+    request_string << coordinate.lat << "," << coordinate.lon << "|";
+  }
+  request.target(request_string.str());
+  boost::beast::http::write(stream, request);
+  boost::beast::http::read(stream, buffer, response);
+  boost::beast::error_code error_code;
+  stream.socket().shutdown(boost::asio::ip::tcp::socket::shutdown_both,
+                           error_code);
+  if (error_code.failed()) {
+    throw std::invalid_argument(error_code.message());
+  }
+  return boost::beast::buffers_to_string(response.body().data());
+}
+
+// https://www.opentopodata.org/ must be running in docker:
+/*
+docker run --rm -it --volume "/mnt/d/OpenTopoData/:/app/data/:ro" --volume
+"/mnt/d/OpenTopoData/opentopodata:/app/config:ro" -e N_UWSGI_THREADS=12 -e
+CONFIG_PATH="/app/config/config.yaml" -p 5000:5000 opentopodata sh -c
+"/usr/bin/supervisord -c /app/docker/supervisord.conf"
+*/
+void BackfillElevation(Coordinates& coordinates) {
+  if (coordinates.empty()) {
+    return;
+  }
+  if (coordinates[0].alt) {
+    return;
+  }
+  constexpr int batch_size = 1000;
+  for (int batch = 0; batch < coordinates.size() / batch_size + 1; ++batch) {
+    std::cout << ReadElevation(
+        std::span(coordinates.begin() + batch * batch_size,
+        coordinates.begin() +
+            std::min<int>((batch + 1) * batch_size, coordinates.size())));
+  }
+}
+
 void ParseCoordinatesFromLinestring(const tinyxml2::XMLElement& linestring,
                       Coordinates& coordinates, const std::string& name) {
   const tinyxml2::XMLElement* xml_coordinates =
@@ -262,6 +297,7 @@ void ConvertFile(std::string_view input_file,
       const std::string name = ParseName(*placemark);
 //      std::osyncstream(boost::nowide::cout) << name << std::endl;
       ParseMultiGeometry(*placemark, coordinates, name);
+      BackfillElevation(coordinates);
       std::osyncstream(boost::nowide::cout)
           << "  Parsed " << coordinates.size() << " coordinates for " << name
           << std::endl;

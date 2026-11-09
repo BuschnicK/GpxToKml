@@ -1,24 +1,28 @@
 /*
-error: 2020-11-25T08:59:11+00:00 while parsing:
-"C:\Temp\export\activities\4388491447.gpx"
+Self hosted Open Elevation API:
+https://open-elevation.com/
+https://www.opentopodata.org/ <- use this
 
-error: 2020-11-25T08:59:11+00:00 while parsing:
-"C:\Temp\export\activities\4388491447.gpx"
+Copernicus global dataset (only allows partial downloads):
+https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM
 
-error: Missing trk element while parsing:
-"C:\Temp\export\activities\18168000312.gpx"
+Swiss local:
+https://www.swisstopo.admin.ch/en/height-model-swissalti3d
 
-error: Output file already exists, skipping
-"C:\Temp\export\activities\2025-10-17 Afternoon Ride.kml" while parsing:
-"C:\Temp\export\activities\16170876503.gpx"
+Some GPS tracks come without timestamps ;-/
 
-error: Output file already exists, skipping
-"C:\Temp\export\activities\2025-08-14 Evening Ride.kml" while parsing:
-"C:\Temp\export\activities\15460189056.gpx"
+Doesn't fit on Raspberry pi:
+df -h /
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/mmcblk0p2   15G  8.2G  5.2G  61% /
+
+Install on windows instead.
 */
+
 #include <SDKDDKVer.h>
 
 #include <atomic>
+#include <cassert>
 #include <condition_variable>
 #include <cstdlib>
 #include <exception>
@@ -50,66 +54,33 @@ error: Output file already exists, skipping
 namespace {
 
 struct Coordinate {
-  double lat;
-  double lon;
-  double alt;
+  double lat = 0;
+  double lon = 0;
+  double alt = 0;
+  double timestamp = 0;  // In ms since the epoch.
 };
 
 using Coordinates = std::vector<Coordinate>;
 
-std::tm ParseTime(const tinyxml2::XMLElement& root) {
-  const tinyxml2::XMLElement* element = root.FirstChildElement("metadata");
-  if (!element) {
-    throw std::invalid_argument("Missing metadata element");
-  }
-  element = element->FirstChildElement("time");
-  if (!element) {
-    throw std::invalid_argument("Missing metadata time element");
-  }
-  std::istringstream time_stream(element->GetText());
-  std::tm time;
-  time_stream >> std::get_time(&time, "%Y-%m-%dT%H:%M:%SZ");
+double ParseTimestamp(const std::string_view text) {
+  std::istringstream time_stream(text.data());
+  std::chrono::sys_time<std::chrono::milliseconds> time_point;
+  time_stream >> std::chrono::parse("%FT%T%Z", time_point);
   if (time_stream.fail()) {
-    throw std::invalid_argument(element->GetText());
+    throw std::invalid_argument(text.data());
   }
-  return time;
+  return static_cast<double>(time_point.time_since_epoch().count());
 }
 
-std::string ParseName(const tinyxml2::XMLElement& track) {
-  const tinyxml2::XMLElement* name = track.FirstChildElement("name");
+std::string ParseName(const tinyxml2::XMLElement& placemark) {
+  const tinyxml2::XMLElement* name = placemark.FirstChildElement("name");
   if (!name) {
     throw std::invalid_argument("Missing name element");
   }
   return name->GetText();
 }
 
-Coordinates ParseCoordinates(const tinyxml2::XMLElement& track) {
-  const tinyxml2::XMLElement* segment = track.FirstChildElement("trkseg");
-  if (!segment) {
-    throw std::invalid_argument("Missing trkseg element");
-  }
-
-  Coordinates coordinates;
-  coordinates.reserve(segment->ChildElementCount("trkpt"));
-  for (const tinyxml2::XMLElement* point = segment->FirstChildElement("trkpt");
-       point; point = point->NextSiblingElement("trkpt")) {
-    const tinyxml2::XMLAttribute* lat = point->FindAttribute("lat");
-    const tinyxml2::XMLAttribute* lon = point->FindAttribute("lon");
-    if (!lat || !lon) {
-      throw std::invalid_argument("Missing lat/lon attributes");
-    }
-    const tinyxml2::XMLElement* elevation = point->FirstChildElement("ele");
-    if (!elevation) {
-      throw std::invalid_argument("Missing ele element");
-    }
-    coordinates.push_back(
-        Coordinate({.lat = boost::lexical_cast<double>(lat->Value()),
-                    .lon = boost::lexical_cast<double>(lon->Value()),
-                    .alt = boost::lexical_cast<double>(elevation->GetText())}));
-  }
-  return coordinates;
-}
-
+/*
 std::string NormalizeFilename(const std::string& filename) {
   // List of illegal characters: https://stackoverflow.com/a/31976060
   return boost::algorithm::trim_copy(
@@ -178,6 +149,88 @@ void WriteFile(std::string_view name, const std::tm& time,
         boost::str(boost::format("Failed writing to: \"%s\"") % output_path));
   }
 }
+*/
+
+void ParseCoordinatesFromLinestring(const tinyxml2::XMLElement& linestring,
+                      Coordinates& coordinates, const std::string& name) {
+  const tinyxml2::XMLElement* xml_coordinates =
+      linestring.FirstChildElement("coordinates");
+  if (!xml_coordinates) {
+    throw std::invalid_argument(boost::str(
+        boost::format("Missing coordinates element in \"%s\"") % name));
+  }
+  const char* text_coordinates = xml_coordinates->GetText();
+  if (!text_coordinates) {
+    throw std::invalid_argument(boost::str(
+        boost::format("Missing coordinates value in \"%s\"") % name));
+  }
+  Coordinate coordinate;
+  int characters_consumed = 0;
+  while (sscanf_s(text_coordinates, "%lf,%lf,%lf%n", &coordinate.lon,
+                  &coordinate.lat, &coordinate.alt,
+                  &characters_consumed) == 3) {
+    coordinates.push_back(coordinate);
+    text_coordinates += characters_consumed;
+  }
+}
+
+void ParseCoordinatesFromTrack(const tinyxml2::XMLElement& track,
+                               Coordinates& coordinates,
+                               const std::string& name) {
+  // Two parallel arrays: <when> and <gx:coord>. We assume <when> always comes
+  // first.
+  Coordinates temp;
+  for (const tinyxml2::XMLElement* when = track.FirstChildElement("when");
+       when != nullptr; when = when->NextSiblingElement("when")) {
+    Coordinate coordinate;
+    coordinate.timestamp = ParseTimestamp(when->GetText());
+    temp.push_back(coordinate);
+  }
+  int index = 0;
+  for (const tinyxml2::XMLElement* where = track.FirstChildElement("gx:coord");
+       where != nullptr && index < temp.size();
+       where = where->NextSiblingElement("gx:coord"), ++index) {
+    Coordinate& coordinate = temp[index];
+    assert(coordinate.timestamp != 0);
+    if (sscanf_s(where->GetText(), "%lf %lf %lf", &coordinate.lon,
+                 &coordinate.lat, &coordinate.alt) != 3) {
+      throw std::invalid_argument(where->GetText());
+    }
+  }
+  coordinates.insert(coordinates.end(), std::make_move_iterator(temp.begin()),
+                     std::make_move_iterator(temp.end()));
+}
+
+void ParseMultiGeometry(const tinyxml2::XMLElement& parent,
+                        Coordinates& coordinates, const std::string& name) {
+  if (const tinyxml2::XMLElement* multigeometry =
+          parent.FirstChildElement("MultiGeometry")) {
+    ParseMultiGeometry(*multigeometry, coordinates, name);
+  }
+  for (const tinyxml2::XMLElement* linestring =
+           parent.FirstChildElement("LineString");
+       linestring != nullptr;
+       linestring = linestring->NextSiblingElement("LineString")) {
+    ParseCoordinatesFromLinestring(*linestring, coordinates, name);
+  }
+  for (const tinyxml2::XMLElement* multitrack =
+           parent.FirstChildElement("gx:MultiTrack");
+       multitrack != nullptr;
+       multitrack = multitrack->NextSiblingElement("gx:MultiTrack")) {
+    for (const tinyxml2::XMLElement* track =
+             multitrack->FirstChildElement("gx:Track");
+         track != nullptr;
+         track = track->NextSiblingElement("gx:Track")) {
+      ParseCoordinatesFromTrack(*track, coordinates, name);
+    }
+  }
+  // Parse tracks without a multitrack parent element.
+  for (const tinyxml2::XMLElement* track =
+           parent.FirstChildElement("gx:Track");
+       track != nullptr; track = track->NextSiblingElement("gx:Track")) {
+    ParseCoordinatesFromTrack(*track, coordinates, name);
+  }
+}
 
 void ConvertFile(std::string_view input_file,
                  const boost::filesystem::path& output_dir) {
@@ -187,22 +240,32 @@ void ConvertFile(std::string_view input_file,
       throw std::invalid_argument(boost::str(
           boost::format("Failed reading XML file %s") % xml_doc.ErrorStr()));
     }
-    const tinyxml2::XMLElement* root = xml_doc.FirstChildElement("gpx");
+    const tinyxml2::XMLElement* root = xml_doc.FirstChildElement("kml");
     if (!root) {
-      throw std::invalid_argument("Missing root element");
+      throw std::invalid_argument("Missing kml element");
+    }
+    root = root->FirstChildElement("Document");
+    if (!root) {
+      throw std::invalid_argument("Missing Document element");
+    }
+    root = root->FirstChildElement("Folder");
+    if (!root) {
+      throw std::invalid_argument("Missing Folder element");
     }
 
-    const std::tm time = ParseTime(*root);
-
-    const tinyxml2::XMLElement* track = root->FirstChildElement("trk");
-    if (!track) {
-      throw std::invalid_argument("Missing trk element");
+    Coordinates coordinates;
+    for (const tinyxml2::XMLElement* placemark =
+             root->FirstChildElement("Placemark");
+         placemark != nullptr;
+         placemark = placemark->NextSiblingElement("Placemark")) {
+      coordinates.clear();
+      const std::string name = ParseName(*placemark);
+//      std::osyncstream(boost::nowide::cout) << name << std::endl;
+      ParseMultiGeometry(*placemark, coordinates, name);
+      std::osyncstream(boost::nowide::cout)
+          << "  Parsed " << coordinates.size() << " coordinates for " << name
+          << std::endl;
     }
-
-    const std::string name = ParseName(*track);
-    const Coordinates coordinates = ParseCoordinates(*track);
-
-    WriteFile(name, time, coordinates, output_dir);
   } catch (const std::exception& error) {
     throw std::invalid_argument(
         boost::str(boost::format("%s while parsing: \"%s\"") % error.what() % input_file));
@@ -239,7 +302,7 @@ void Main(std::string_view input_dir,
       continue;
     }
     if (boost::algorithm::to_lower_copy(entry.path().extension().string()) !=
-        ".gpx") {
+        ".kml") {
       continue;
     }
     std::osyncstream(boost::nowide::cout) << "Reading: " << entry << std::endl;

@@ -66,76 +66,83 @@ std::string ParseName(const tinyxml2::XMLElement& placemark) {
   return name->GetText();
 }
 
-/*
 std::string NormalizeFilename(const std::string& filename) {
   // List of illegal characters: https://stackoverflow.com/a/31976060
   return boost::algorithm::trim_copy(
       boost::regex_replace(filename, boost::regex(R"([<>:"\/\|\?\*])"), "_"));
 }
 
-void WriteFile(std::string_view name, const std::tm& time,
+void WriteFile(const std::string_view name,
                const Coordinates& coordinates,
                const boost::filesystem::path& output_dir) {
-  std::stringstream basename;
-  basename << std::put_time(&time, "%Y-%m-%d") << " " << name;
   std::stringstream filename;
-  filename << basename.str() << ".kml";
+  filename << name << ".gpx";
   const boost::filesystem::path output_path =
       output_dir / NormalizeFilename(filename.str());
-  if (boost::filesystem::exists(output_path)) {
+  /* if (boost::filesystem::exists(output_path)) {
     throw std::invalid_argument(
         boost::str(boost::format("Output file already exists, skipping \"%s\"") % output_path.string()));
-  }
-  std::osyncstream(boost::nowide::cout) << "Writing: " << output_path << std::endl;
+  }*/
+  std::osyncstream(boost::nowide::cout) << "  Writing: " << output_path << std::endl;
   std::shared_ptr<FILE> file(
       boost::nowide::fopen(output_path.string().data(), "w"), fclose);
 
   tinyxml2::XMLDocument xml_doc;
   xml_doc.InsertEndChild(xml_doc.NewDeclaration());
 
-  tinyxml2::XMLElement* root = xml_doc.NewElement("kml");
-  root->SetAttribute("xmlns", "http://www.opengis.net/kml/2.2");
-  root->SetAttribute("xmlns:gx", "http://www.google.com/kml/ext/2.2");
-  root->SetAttribute("xmlns:kml", "http://www.opengis.net/kml/2.2");
-  root->SetAttribute("xmlns:atom", "http://www.w3.org/2005/Atom");
-  tinyxml2::XMLElement* document = root->InsertNewChildElement("Document");
-  document->InsertNewChildElement("name")->SetText(filename.str().data());
-  tinyxml2::XMLElement* style = document->InsertNewChildElement("Style");
-  style->SetAttribute("id", "style1");
-  tinyxml2::XMLElement* line_style = style->InsertNewChildElement("LineStyle");
-  line_style->InsertNewChildElement("color")->SetText("ff0000ff");
-  line_style->InsertNewChildElement("width")->SetText("4");
-  tinyxml2::XMLElement* style_map = document->InsertNewChildElement("StyleMap");
-  style_map->SetAttribute("id", "stylemap_id00");
-  tinyxml2::XMLElement* pair = style_map->InsertNewChildElement("Pair");
-  pair->InsertNewChildElement("key")->SetText("normal");
-  pair->InsertNewChildElement("styleUrl")->SetText("style1");
-  pair = style_map->InsertNewChildElement("Pair");
-  pair->InsertNewChildElement("key")->SetText("highlight");
-  pair->InsertNewChildElement("styleUrl")->SetText("style1");
+  tinyxml2::XMLElement* gpx = xml_doc.NewElement("gpx");
+  gpx->SetAttribute("version", "1.1");
+  gpx->SetAttribute("creator", "BuschnicK");
+  gpx->SetAttribute("xmlns", "http://www.topografix.com/GPX/1/1");
 
-  tinyxml2::XMLElement* place = document->InsertNewChildElement("Placemark");
-  place->InsertNewChildElement("name")->SetText(basename.str().data());
-  place->InsertNewChildElement("styleUrl")->SetText("#stylemap_id00");
-
-  std::stringstream coordinate_string;
-  coordinate_string.precision(7);
-  for (const Coordinate& coordinate : coordinates) {
-    coordinate_string << std::fixed << coordinate.lon << "," << coordinate.lat
-                      << "," << coordinate.alt << " ";
+  tinyxml2::XMLElement* metadata = gpx->InsertNewChildElement("metadata");
+  tinyxml2::XMLElement* metatime = metadata->InsertNewChildElement("time");
+  const std::size_t timepos = name.find(" ");
+  if (timepos == std::string::npos) {
+    throw std::invalid_argument(boost::str(
+        boost::format("Couldn't find date prefix in \"%s\"") % name));
   }
-  place->InsertNewChildElement("MultiGeometry")
-      ->InsertNewChildElement("LineString")
-      ->InsertNewChildElement("coordinates")
-      ->SetText(coordinate_string.str().data());
-  xml_doc.InsertEndChild(root);
+  std::tm tm = {};
+  std::stringstream ss(name.substr(0, timepos).data());
+  ss >> std::get_time(&tm, "%Y-%m-%d");
+  metatime->SetText(std::format("{:%Y-%m-%dT%H:%M:%SZ}",
+                  std::chrono::system_clock::from_time_t(std::mktime(&tm)))
+          .data());
 
+  // https://www.topografix.com/GPX/1/1/#type_trkType
+  tinyxml2::XMLElement* trk = gpx->InsertNewChildElement("trk");
+  tinyxml2::XMLElement* trkname = trk->InsertNewChildElement("name");
+  trkname->SetText(name.data());
+  tinyxml2::XMLElement* trkseg = trk->InsertNewChildElement("trkseg");
+  for (const Coordinate& coordinate : coordinates) {
+    tinyxml2::XMLElement* trkpt = trkseg->InsertNewChildElement("trkpt");
+    trkpt->SetAttribute(
+        "lat", boost::lexical_cast<std::string>(coordinate.lat).data());
+    trkpt->SetAttribute(
+        "lon", boost::lexical_cast<std::string>(coordinate.lon).data());
+    if (coordinate.alt) {
+      tinyxml2::XMLElement* ele = trkpt->InsertNewChildElement("ele");
+      ele->SetText(boost::lexical_cast<std::string>(coordinate.alt).data());
+    }
+    if (coordinate.timestamp) {
+      tinyxml2::XMLElement* time = trkpt->InsertNewChildElement("time");
+      time->SetText(
+          std::format(
+              "{:%Y-%m-%dT%H:%M:%SZ}",
+              std::chrono::system_clock::time_point(
+                  std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::duration<double>(
+                                  coordinate.timestamp / 1000.0))))
+              .data());
+    }
+  }
+
+  xml_doc.InsertEndChild(gpx);
   if (xml_doc.SaveFile(file.get()) != tinyxml2::XML_SUCCESS) {
     throw std::invalid_argument(
         boost::str(boost::format("Failed writing to: \"%s\"") % output_path));
   }
 }
-*/
 
 std::string ReadElevation(const std::span<const Coordinate> coordinates) {
   boost::asio::io_context io_context;
@@ -319,10 +326,11 @@ void ConvertFile(std::string_view input_file,
       const std::string name = ParseName(*placemark);
       std::osyncstream(boost::nowide::cout) << name << std::endl;
       ParseMultiGeometry(*placemark, coordinates, name);
-      BackfillElevation(coordinates);
+//      BackfillElevation(coordinates);
       std::osyncstream(boost::nowide::cout)
           << "  Parsed " << coordinates.size() << " coordinates for " << name
           << std::endl;
+      WriteFile(name, coordinates, output_dir);
     }
   } catch (const std::exception& error) {
     throw std::invalid_argument(

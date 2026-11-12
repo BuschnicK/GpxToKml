@@ -26,6 +26,7 @@
 #include "boost/beast/version.hpp"
 #include "boost/filesystem.hpp"
 #include "boost/format.hpp"
+#include "boost/json.hpp"
 #include "boost/lexical_cast.hpp"
 #include "boost/nowide/args.hpp"
 #include "boost/nowide/filesystem.hpp"
@@ -136,7 +137,7 @@ void WriteFile(std::string_view name, const std::tm& time,
 }
 */
 
-std::string ReadElevation(const std::span<Coordinate> coordinates) {
+std::string ReadElevation(const std::span<const Coordinate> coordinates) {
   boost::asio::io_context io_context;
   boost::asio::ip::tcp::resolver resolver(io_context);
   boost::beast::tcp_stream stream(io_context);
@@ -163,12 +164,28 @@ std::string ReadElevation(const std::span<Coordinate> coordinates) {
   return boost::beast::buffers_to_string(response.body().data());
 }
 
+void AnnotateElevation(const std::string_view json_string,
+                       const std::span<Coordinate> coordinates) {
+  const boost::json::value json = boost::json::parse(json_string);
+  if (json.at("status") != "OK") {
+    throw std::invalid_argument(boost::str(
+        boost::format("The server returned an error status: \n%s") % json_string));     
+  }
+  const boost::json::value results = json.at("results");
+  if (!results.is_array() || results.as_array().size() != coordinates.size()) {
+    throw std::invalid_argument(
+        boost::str(boost::format("Unexpected number of results: \n%s") %
+                   json_string));
+  }
+  for (int i = 0; i < coordinates.size(); ++i) {
+    coordinates[i].alt =
+        results.as_array().at(i).as_object().at("elevation").as_double();
+  }
+}
+
 // https://www.opentopodata.org/ must be running in docker:
 /*
-docker run --rm -it --volume "/mnt/d/OpenTopoData/:/app/data/:ro" --volume
-"/mnt/d/OpenTopoData/opentopodata:/app/config:ro" -e N_UWSGI_THREADS=12 -e
-CONFIG_PATH="/app/config/config.yaml" -p 5000:5000 opentopodata sh -c
-"/usr/bin/supervisord -c /app/docker/supervisord.conf"
+docker run --rm -it --volume "D:/OpenTopoData/:/app/data/:ro" -e N_UWSGI_THREADS=12 -e CONFIG_PATH="/app/data/opentopodata/config.yaml" -p 5000:5000 opentopodata sh -c "/usr/bin/supervisord -c /app/docker/supervisord.conf"
 */
 void BackfillElevation(Coordinates& coordinates) {
   if (coordinates.empty()) {
@@ -177,13 +194,18 @@ void BackfillElevation(Coordinates& coordinates) {
   if (coordinates[0].alt) {
     return;
   }
+  std::osyncstream(boost::nowide::cout) << "  Backfilling elevation" << std::flush;
   constexpr int batch_size = 1000;
   for (int batch = 0; batch < coordinates.size() / batch_size + 1; ++batch) {
-    std::cout << ReadElevation(
-        std::span(coordinates.begin() + batch * batch_size,
-        coordinates.begin() +
-            std::min<int>((batch + 1) * batch_size, coordinates.size())));
+    const std::span<Coordinate> coordinates_batch(
+        coordinates.begin() + batch * batch_size,
+              coordinates.begin() + std::min<size_t>((batch + 1) * batch_size,
+                                                     coordinates.size()));
+    const std::string json_string = ReadElevation(coordinates_batch);
+    AnnotateElevation(json_string, coordinates_batch);
+    std::osyncstream(boost::nowide::cout) << "." << std::flush;
   }
+  std::osyncstream(boost::nowide::cout) << std::endl;
 }
 
 void ParseCoordinatesFromLinestring(const tinyxml2::XMLElement& linestring,
@@ -295,7 +317,7 @@ void ConvertFile(std::string_view input_file,
          placemark = placemark->NextSiblingElement("Placemark")) {
       coordinates.clear();
       const std::string name = ParseName(*placemark);
-//      std::osyncstream(boost::nowide::cout) << name << std::endl;
+      std::osyncstream(boost::nowide::cout) << name << std::endl;
       ParseMultiGeometry(*placemark, coordinates, name);
       BackfillElevation(coordinates);
       std::osyncstream(boost::nowide::cout)

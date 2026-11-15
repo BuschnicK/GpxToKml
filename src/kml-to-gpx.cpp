@@ -145,6 +145,7 @@ void WriteFile(const std::string_view name,
 }
 
 std::string ReadElevation(const std::span<const Coordinate> coordinates) {
+  boost::beast::http::response<boost::beast::http::dynamic_body> response;
   boost::asio::io_context io_context;
   boost::asio::ip::tcp::resolver resolver(io_context);
   boost::beast::tcp_stream stream(io_context);
@@ -153,7 +154,6 @@ std::string ReadElevation(const std::span<const Coordinate> coordinates) {
       boost::beast::http::verb::get, "", 11};
   request.set(boost::beast::http::field::host, "localhost");
   boost::beast::flat_buffer buffer;
-  boost::beast::http::response<boost::beast::http::dynamic_body> response;
   std::ostringstream request_string;
   request_string << "/v1/global?locations=";
   for (const Coordinate& coordinate : coordinates) {
@@ -167,6 +167,11 @@ std::string ReadElevation(const std::span<const Coordinate> coordinates) {
                            error_code);
   if (error_code.failed()) {
     throw std::invalid_argument(error_code.message());
+  }
+  if (response.result() != boost::beast::http::status::ok) {
+    throw std::invalid_argument(
+        boost::str(boost::format("The server returned an error status: %s") %
+                   response.result()));
   }
   return boost::beast::buffers_to_string(response.body().data());
 }
@@ -201,18 +206,27 @@ void BackfillElevation(Coordinates& coordinates) {
   if (coordinates[0].alt) {
     return;
   }
-  std::osyncstream(boost::nowide::cout) << "  Backfilling elevation" << std::flush;
   constexpr int batch_size = 1000;
   for (int batch = 0; batch < coordinates.size() / batch_size + 1; ++batch) {
-    const std::span<Coordinate> coordinates_batch(
-        coordinates.begin() + batch * batch_size,
-              coordinates.begin() + std::min<size_t>((batch + 1) * batch_size,
-                                                     coordinates.size()));
-    const std::string json_string = ReadElevation(coordinates_batch);
-    AnnotateElevation(json_string, coordinates_batch);
-    std::osyncstream(boost::nowide::cout) << "." << std::flush;
+    for (int retry = 0;; ++retry) {
+      try {
+        const std::span<Coordinate> coordinates_batch(
+            coordinates.begin() + batch * batch_size,
+            coordinates.begin() +
+                std::min<size_t>((batch + 1) * batch_size, coordinates.size()));
+        const std::string json_string = ReadElevation(coordinates_batch);
+        AnnotateElevation(json_string, coordinates_batch);
+        break;
+      } catch (const std::exception& error) {
+        std::osyncstream(boost::nowide::cerr)
+            << "Retryable error (" << retry << "): " << error.what() << std::endl;
+        if (retry > 20) {
+          throw;
+        }
+        Sleep(5000 + (rand() % 5000));
+      }
+    }
   }
-  std::osyncstream(boost::nowide::cout) << std::endl;
 }
 
 void ParseCoordinatesFromLinestring(const tinyxml2::XMLElement& linestring,
@@ -235,6 +249,75 @@ void ParseCoordinatesFromLinestring(const tinyxml2::XMLElement& linestring,
                   &characters_consumed) == 3) {
     coordinates.push_back(coordinate);
     text_coordinates += characters_consumed;
+  }
+}
+
+// TODO: Repla
+void StitchLinestrings(std::span<Coordinates> linestrings,
+                       Coordinates& coordinates) {
+  // Unfortunately KML MultiGeometry does not imply an order. So we need to
+  // apply a greedy heuristic for sorting line strings in order for them to
+  // connect correctly into a single track.
+  if (linestrings.empty()) {
+    return;
+  }
+  if (linestrings.size() == 1) {
+    coordinates = std::move(linestrings[0]);
+    return;
+  }
+  // Find the most likely starting position:
+  // - a start point that is farthest away from all other end points
+  double best_min_distance = -1.0;
+  int start_index = 0;
+  for (int i = 0; i < linestrings.size(); ++i) {
+    double min_dist_to_any_end = std::numeric_limits<double>::max();
+    for (int j = 0; j < linestrings.size(); ++j) {
+      if (i == j) {
+        continue;
+      }
+      double delta_lat = linestrings[i].front().lat - linestrings[j].back().lat;
+      delta_lat *= delta_lat;
+      double delta_lon = linestrings[i].front().lon - linestrings[j].back().lon;
+      delta_lon *= delta_lon;
+      const double distance = delta_lat + delta_lon;
+      min_dist_to_any_end = std::min(min_dist_to_any_end, distance);
+    }
+    if (min_dist_to_any_end > best_min_distance) {
+      best_min_distance = min_dist_to_any_end;
+      start_index = i;
+    }
+  }
+  assert(start_index >= 0);
+  std::vector<int> used;
+  used.push_back(start_index);
+  while (used.size() != linestrings.size()) {
+    double min_distance = std::numeric_limits<double>::max();
+    int next_index = -1;
+    int i = *used.rbegin();
+    for (int j = 0; j < linestrings.size(); ++j) {
+      if (i == j) {
+        continue;
+      }
+      if (std::find(used.begin(), used.end(), j) != used.end()) {
+        continue;
+      }
+      double delta_lat = linestrings[i].back().lat - linestrings[j].front().lat;
+      delta_lat *= delta_lat;
+      double delta_lon = linestrings[i].back().lon - linestrings[j].front().lon;
+      delta_lon *= delta_lon;
+      const double distance = delta_lat + delta_lon;
+      if (distance < min_distance) {
+        min_distance = distance;
+        next_index = j;
+      }
+    }
+    used.push_back(next_index);
+  }
+  assert(used.size() == linestrings.size());
+  for (int index : used) {
+    coordinates.insert(coordinates.end(),
+                       std::make_move_iterator(linestrings[index].begin()),
+                       std::make_move_iterator(linestrings[index].end()));
   }
 }
 
@@ -271,12 +354,15 @@ void ParseMultiGeometry(const tinyxml2::XMLElement& parent,
           parent.FirstChildElement("MultiGeometry")) {
     ParseMultiGeometry(*multigeometry, coordinates, name);
   }
+  std::vector<Coordinates> linestrings;
   for (const tinyxml2::XMLElement* linestring =
            parent.FirstChildElement("LineString");
        linestring != nullptr;
        linestring = linestring->NextSiblingElement("LineString")) {
-    ParseCoordinatesFromLinestring(*linestring, coordinates, name);
+    linestrings.push_back(Coordinates());
+    ParseCoordinatesFromLinestring(*linestring, linestrings.back(), name);
   }
+  StitchLinestrings(linestrings, coordinates);
   for (const tinyxml2::XMLElement* multitrack =
            parent.FirstChildElement("gx:MultiTrack");
        multitrack != nullptr;
@@ -298,44 +384,74 @@ void ParseMultiGeometry(const tinyxml2::XMLElement& parent,
 
 void ConvertFile(std::string_view input_file,
                  const boost::filesystem::path& output_dir) {
-  try {
-    tinyxml2::XMLDocument xml_doc;
-    if (xml_doc.LoadFile(input_file.data()) != tinyxml2::XML_SUCCESS) {
-      throw std::invalid_argument(boost::str(
-          boost::format("Failed reading XML file %s") % xml_doc.ErrorStr()));
-    }
-    const tinyxml2::XMLElement* root = xml_doc.FirstChildElement("kml");
-    if (!root) {
-      throw std::invalid_argument("Missing kml element");
-    }
-    root = root->FirstChildElement("Document");
-    if (!root) {
-      throw std::invalid_argument("Missing Document element");
-    }
-    root = root->FirstChildElement("Folder");
-    if (!root) {
-      throw std::invalid_argument("Missing Folder element");
-    }
-
-    Coordinates coordinates;
-    for (const tinyxml2::XMLElement* placemark =
-             root->FirstChildElement("Placemark");
-         placemark != nullptr;
-         placemark = placemark->NextSiblingElement("Placemark")) {
-      coordinates.clear();
-      const std::string name = ParseName(*placemark);
-      std::osyncstream(boost::nowide::cout) << name << std::endl;
-      ParseMultiGeometry(*placemark, coordinates, name);
-//      BackfillElevation(coordinates);
-      std::osyncstream(boost::nowide::cout)
-          << "  Parsed " << coordinates.size() << " coordinates for " << name
-          << std::endl;
-      WriteFile(name, coordinates, output_dir);
-    }
-  } catch (const std::exception& error) {
-    throw std::invalid_argument(
-        boost::str(boost::format("%s while parsing: \"%s\"") % error.what() % input_file));
+  tinyxml2::XMLDocument xml_doc;
+  if (xml_doc.LoadFile(input_file.data()) != tinyxml2::XML_SUCCESS) {
+    throw std::invalid_argument(boost::str(
+        boost::format("Failed reading XML file %s") % xml_doc.ErrorStr()));
   }
+  const tinyxml2::XMLElement* root = xml_doc.FirstChildElement("kml");
+  if (!root) {
+    throw std::invalid_argument("Missing kml element");
+  }
+  root = root->FirstChildElement("Document");
+  if (!root) {
+    throw std::invalid_argument("Missing Document element");
+  }
+  root = root->FirstChildElement("Folder");
+  if (!root) {
+    throw std::invalid_argument("Missing Folder element");
+  }
+
+  boost::asio::io_service io_service;
+  boost::asio::io_service::work work(io_service);
+  boost::thread_group threads;
+  for (std::size_t i = 0; i < std::thread::hardware_concurrency(); ++i) {
+    threads.create_thread(
+        boost::bind(&boost::asio::io_service::run, &io_service));
+  }
+
+  std::atomic<int> num_processed_successfully = 0;
+  std::atomic<int> num_failed = 0;
+  std::atomic<int> num_in_progress = 0;
+  std::mutex mutex;
+  std::condition_variable busy;
+
+  for (const tinyxml2::XMLElement* placemark =
+           root->FirstChildElement("Placemark");
+       placemark != nullptr;
+       placemark = placemark->NextSiblingElement("Placemark")) {
+    std::unique_lock<std::mutex> lock(mutex);
+    // Rate limit the work queue to twice the number of tasks as threads.
+    while (num_in_progress >= threads.size() * 2) {
+      busy.wait(lock);
+    }
+    ++num_in_progress;
+
+    io_service.post([placemark, output_dir, &num_processed_successfully,
+                     &num_failed, &num_in_progress, &busy]() {
+      try {
+        Coordinates coordinates;
+        const std::string name = ParseName(*placemark);
+        ParseMultiGeometry(*placemark, coordinates, name);
+        BackfillElevation(coordinates);
+        WriteFile(name, coordinates, output_dir);
+        std::osyncstream(boost::nowide::cout)
+            << "  Wrote " << coordinates.size() << " coordinates for " << name
+            << std::endl;
+        ++num_processed_successfully;
+        --num_in_progress;
+        busy.notify_one();
+      } catch (const std::exception& error) {
+        std::osyncstream(boost::nowide::cerr)
+            << "error: " << error.what() << std::endl;
+        ++num_failed;
+        --num_in_progress;
+        busy.notify_one();
+      }
+    });
+  }
+  io_service.stop();
+  threads.join_all();
 }
 
 void Main(std::string_view input_dir,
@@ -349,19 +465,6 @@ void Main(std::string_view input_dir,
                                 *output_dir_string));
   }
 
-  boost::asio::io_service io_service;
-  boost::asio::io_service::work work(io_service);
-  boost::thread_group threads;
-  for (std::size_t i = 0; i < std::thread::hardware_concurrency(); ++i) {
-    threads.create_thread(
-        boost::bind(&boost::asio::io_service::run, &io_service));
-  }
-
-  std::atomic<int> num_processed_successfully = 0;
-  std::atomic<int> num_failed = 0;  
-  std::atomic<int> num_in_progress = 0;
-  std::mutex mutex;
-  std::condition_variable busy;
   for (boost::filesystem::directory_entry& entry :
        boost::filesystem::directory_iterator(input_dir.data())) {
     if (!boost::filesystem::is_regular_file(entry)) {
@@ -372,34 +475,14 @@ void Main(std::string_view input_dir,
       continue;
     }
     std::osyncstream(boost::nowide::cout) << "Reading: " << entry << std::endl;
-
-    std::unique_lock<std::mutex> lock(mutex);
-    // Rate limit the work queue to twice the number of tasks as threads.
-    while (num_in_progress >= threads.size() * 2) {
-      busy.wait(lock);
+    try {
+      ConvertFile(entry.path().string(), output_dir);
+    } catch (const std::exception& error) {
+      std::osyncstream(boost::nowide::cerr)
+          << "error: " << error.what() << std::endl;
     }
-    ++num_in_progress;
-
-    io_service.post([entry, output_dir, &num_processed_successfully,
-                     &num_failed, &num_in_progress, &busy]() {
-      try {
-        ConvertFile(entry.path().string(), output_dir);
-        ++num_processed_successfully;
-        --num_in_progress;
-        busy.notify_one();
-      } catch (const std::exception& error) {
-        std::osyncstream(boost::nowide::cerr) << "error: " << error.what() << std::endl;
-        ++num_failed;
-        --num_in_progress;
-        busy.notify_one();
-      }
-    });
   }
-
-  io_service.stop();
-  threads.join_all();
-  boost::nowide::cout << "Succeeded: " << num_processed_successfully
-            << " Failed: " << num_failed << std::endl;
+  boost::nowide::cout << "Succeeded!" << std::endl;
 }
 
 }  // namespace

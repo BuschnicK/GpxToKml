@@ -7,6 +7,7 @@
 #include <exception>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <span>
 #include <sstream>
@@ -252,7 +253,25 @@ void ParseCoordinatesFromLinestring(const tinyxml2::XMLElement& linestring,
   }
 }
 
-// TODO: Repla
+// Computes the length of all gaps in the assumed to be continuous set of
+// linestrings. Does *not* treat them as a closed loop, so we exclude the
+// connection between the end of the final one and beginning of the first.
+double ComputeLength(const std::span<const Coordinates> linestrings,
+                     const std::span<const int> path) {
+  double length = 0;
+  const int count = static_cast<int>(path.size());
+  for (int i = 1; i < count; ++i) {
+    const Coordinate& end = linestrings[path[i - 1]].back();
+    const Coordinate& start = linestrings[path[i]].front();
+    double delta_lat = end.lat - start.lat;
+    delta_lat *= delta_lat;
+    double delta_lon = end.lon - start.lon;
+    delta_lon *= delta_lon;
+    length += delta_lat + delta_lon;
+  }
+  return length;
+}
+
 void StitchLinestrings(std::span<Coordinates> linestrings,
                        Coordinates& coordinates) {
   // Unfortunately KML MultiGeometry does not imply an order. So we need to
@@ -265,56 +284,24 @@ void StitchLinestrings(std::span<Coordinates> linestrings,
     coordinates = std::move(linestrings[0]);
     return;
   }
-  // Find the most likely starting position:
-  // - a start point that is farthest away from all other end points
-  double best_min_distance = -1.0;
-  int start_index = 0;
-  for (int i = 0; i < linestrings.size(); ++i) {
-    double min_dist_to_any_end = std::numeric_limits<double>::max();
-    for (int j = 0; j < linestrings.size(); ++j) {
-      if (i == j) {
-        continue;
-      }
-      double delta_lat = linestrings[i].front().lat - linestrings[j].back().lat;
-      delta_lat *= delta_lat;
-      double delta_lon = linestrings[i].front().lon - linestrings[j].back().lon;
-      delta_lon *= delta_lon;
-      const double distance = delta_lat + delta_lon;
-      min_dist_to_any_end = std::min(min_dist_to_any_end, distance);
-    }
-    if (min_dist_to_any_end > best_min_distance) {
-      best_min_distance = min_dist_to_any_end;
-      start_index = i;
-    }
+
+  // Algorithm: attempt all possible permutations of tracks (we assume a small
+  // number of them). Select the permutation with the smallest average distance
+  // from end to start points.
+  std::vector<int> path(linestrings.size());
+  double best_length = std::numeric_limits<double>::max();
+  for (int i = 0; i < path.size(); ++i) {
+    path[i] = i;
   }
-  assert(start_index >= 0);
-  std::vector<int> used;
-  used.push_back(start_index);
-  while (used.size() != linestrings.size()) {
-    double min_distance = std::numeric_limits<double>::max();
-    int next_index = -1;
-    int i = *used.rbegin();
-    for (int j = 0; j < linestrings.size(); ++j) {
-      if (i == j) {
-        continue;
-      }
-      if (std::find(used.begin(), used.end(), j) != used.end()) {
-        continue;
-      }
-      double delta_lat = linestrings[i].back().lat - linestrings[j].front().lat;
-      delta_lat *= delta_lat;
-      double delta_lon = linestrings[i].back().lon - linestrings[j].front().lon;
-      delta_lon *= delta_lon;
-      const double distance = delta_lat + delta_lon;
-      if (distance < min_distance) {
-        min_distance = distance;
-        next_index = j;
-      }
+  std::vector<int> best_path(path);
+  do {
+    const double length = ComputeLength(linestrings, path);
+    if (length < best_length) {
+      best_length = length;
+      best_path = path;
     }
-    used.push_back(next_index);
-  }
-  assert(used.size() == linestrings.size());
-  for (int index : used) {
+  } while (std::next_permutation(path.begin(), path.end()));
+  for (int index : best_path) {
     coordinates.insert(coordinates.end(),
                        std::make_move_iterator(linestrings[index].begin()),
                        std::make_move_iterator(linestrings[index].end()));
@@ -402,9 +389,9 @@ void ConvertFile(std::string_view input_file,
     throw std::invalid_argument("Missing Folder element");
   }
 
+  boost::thread_group threads;
   boost::asio::io_service io_service;
   boost::asio::io_service::work work(io_service);
-  boost::thread_group threads;
   for (std::size_t i = 0; i < std::thread::hardware_concurrency(); ++i) {
     threads.create_thread(
         boost::bind(&boost::asio::io_service::run, &io_service));

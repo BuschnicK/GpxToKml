@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <exception>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -71,6 +72,32 @@ std::string NormalizeFilename(const std::string& filename) {
   // List of illegal characters: https://stackoverflow.com/a/31976060
   return boost::algorithm::trim_copy(
       boost::regex_replace(filename, boost::regex(R"([<>:"\/\|\?\*])"), "_"));
+}
+
+void WriteCache(Coordinates&& coordinates,
+                const boost::filesystem::path& output_dir) {
+  std::sort(coordinates.begin(), coordinates.end(),
+            [](const Coordinate& lhs, const Coordinate& rhs) {
+              if (lhs.lat == rhs.lat) {
+                return lhs.lon < rhs.lon;
+              }
+              return lhs.lat < rhs.lat;
+            });
+  coordinates.erase(
+      std::unique(coordinates.begin(), coordinates.end(),
+                  [](const Coordinate& lhs, const Coordinate& rhs) {
+                    return lhs.lat == rhs.lat && lhs.lon == rhs.lon;
+                  }),
+      coordinates.end());
+  std::stringstream filename;
+  const boost::filesystem::path output_path = output_dir / "cache.csv";
+  std::osyncstream(boost::nowide::cout)
+      << "Writing: " << output_path << std::endl;
+  std::ofstream file(output_path.string().data());
+  for (const Coordinate& coordinate : coordinates) {
+    file << coordinate.lat << "," << coordinate.lon << "," << coordinate.alt
+         << "\n";
+  }
 }
 
 void WriteFile(const std::string_view name,
@@ -294,13 +321,14 @@ void StitchLinestrings(std::span<Coordinates> linestrings,
     path[i] = i;
   }
   std::vector<int> best_path(path);
+  int num_checks = 0;
   do {
     const double length = ComputeLength(linestrings, path);
     if (length < best_length) {
       best_length = length;
       best_path = path;
     }
-  } while (std::next_permutation(path.begin(), path.end()));
+  } while (std::next_permutation(path.begin(), path.end()) && ++num_checks < 1000);
   for (int index : best_path) {
     coordinates.insert(coordinates.end(),
                        std::make_move_iterator(linestrings[index].begin()),
@@ -401,7 +429,9 @@ void ConvertFile(std::string_view input_file,
   std::atomic<int> num_failed = 0;
   std::atomic<int> num_in_progress = 0;
   std::mutex mutex;
+  std::mutex cache_mutex;
   std::condition_variable busy;
+  Coordinates cache;
 
   for (const tinyxml2::XMLElement* placemark =
            root->FirstChildElement("Placemark");
@@ -415,13 +445,19 @@ void ConvertFile(std::string_view input_file,
     ++num_in_progress;
 
     io_service.post([placemark, output_dir, &num_processed_successfully,
-                     &num_failed, &num_in_progress, &busy]() {
+                     &num_failed, &num_in_progress, &busy, &cache_mutex,
+                     &cache]() {
       try {
         Coordinates coordinates;
         const std::string name = ParseName(*placemark);
         ParseMultiGeometry(*placemark, coordinates, name);
         BackfillElevation(coordinates);
         WriteFile(name, coordinates, output_dir);
+
+        cache_mutex.lock();
+        cache.insert(cache.end(), coordinates.begin(), coordinates.end());
+        cache_mutex.unlock();
+
         std::osyncstream(boost::nowide::cout)
             << "  Wrote " << coordinates.size() << " coordinates for " << name
             << std::endl;
@@ -439,6 +475,8 @@ void ConvertFile(std::string_view input_file,
   }
   io_service.stop();
   threads.join_all();
+
+  WriteCache(std::move(cache), output_dir);
 }
 
 void Main(std::string_view input_dir,

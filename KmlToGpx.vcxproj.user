@@ -1,13 +1,13 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="Current" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
-    <LocalDebuggerCommandArguments>"C:\Temp\Strava Exports"</LocalDebuggerCommandArguments>
+    <LocalDebuggerCommandArguments>"C:\Temp\Hausstock"</LocalDebuggerCommandArguments>
     <DebuggerFlavor>WindowsLocalDebugger</DebuggerFlavor>
     <LocalDebuggerCommandArgumentsHistory>C:\Temp\Strava Exports|"C:\Temp\Strava Exports"|"C:\Temp\Hausstock"|</LocalDebuggerCommandArgumentsHistory>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
-    <LocalDebuggerCommandArguments>"C:\Temp\Strava Exports"</LocalDebuggerCommandArguments>
+    <LocalDebuggerCommandArguments>"C:\Temp\Hausstock"</LocalDebuggerCommandArguments>
     <DebuggerFlavor>WindowsLocalDebugger</DebuggerFlavor>
-    <LocalDebuggerCommandArgumentsHistory>"C:\Temp\Hausstock"|"C:\Temp\Strava Exports"|</LocalDebuggerCommandArgumentsHistory>
+    <LocalDebuggerCommandArgumentsHistory>"C:\Temp\Strava Exports"|"C:\Temp\Hausstock"|</LocalDebuggerCommandArgumentsHistory>
   </PropertyGroup>
 </Project>

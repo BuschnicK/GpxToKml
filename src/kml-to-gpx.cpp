@@ -10,12 +10,15 @@
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <numbers>
 #include <span>
 #include <sstream>
 #include <string_view>
 #include <string>
 #include <syncstream>
 #include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "boost/algorithm/string/case_conv.hpp"
@@ -50,6 +53,16 @@ struct Coordinate {
 
 using Coordinates = std::vector<Coordinate>;
 
+struct PairHash {
+ public:
+  template <typename T, typename U>
+  std::size_t operator()(const std::pair<T, U>& x) const {
+    return std::hash<T>()(x.first) ^ std::hash<U>()(x.second);
+  }
+};
+
+using LookupCache = std::unordered_map<std::pair<double, double>, double, PairHash>;
+
 double ParseTimestamp(const std::string_view text) {
   std::istringstream time_stream(text.data());
   std::chrono::sys_time<std::chrono::milliseconds> time_point;
@@ -78,10 +91,7 @@ void WriteCache(Coordinates&& coordinates,
                 const boost::filesystem::path& output_dir) {
   std::sort(coordinates.begin(), coordinates.end(),
             [](const Coordinate& lhs, const Coordinate& rhs) {
-              if (lhs.lat == rhs.lat) {
-                return lhs.lon < rhs.lon;
-              }
-              return lhs.lat < rhs.lat;
+              return std::tie(lhs.lat, lhs.lon) < std::tie(rhs.lat, rhs.lon);
             });
   coordinates.erase(
       std::unique(coordinates.begin(), coordinates.end(),
@@ -95,9 +105,24 @@ void WriteCache(Coordinates&& coordinates,
       << "Writing: " << output_path << std::endl;
   std::ofstream file(output_path.string().data());
   for (const Coordinate& coordinate : coordinates) {
-    file << coordinate.lat << "," << coordinate.lon << "," << coordinate.alt
+    file << std::setprecision(std::numeric_limits<double>::max_digits10)
+         << std::scientific << coordinate.lat << " "
+         << std::setprecision(std::numeric_limits<double>::max_digits10)
+         << std::scientific << coordinate.lon << " "
+         << std::setprecision(std::numeric_limits<double>::max_digits10)
+         << std::scientific << coordinate.alt
          << "\n";
   }
+}
+
+LookupCache LoadCache(const boost::filesystem::path& output_dir) {
+  LookupCache cache; 
+  std::ifstream file((output_dir / "cache.csv").string().data());
+  double lat, lon, alt;
+  while (file >> lat >> lon >> alt) {
+    cache[std::make_pair(lat, lon)] = alt;
+  }
+  return cache;
 }
 
 void WriteFile(const std::string_view name,
@@ -227,11 +252,17 @@ void AnnotateElevation(const std::string_view json_string,
 /*
 docker run --rm -it --volume "D:/OpenTopoData/:/app/data/:ro" -e N_UWSGI_THREADS=12 -e CONFIG_PATH="/app/data/opentopodata/config.yaml" -p 5000:5000 opentopodata sh -c "/usr/bin/supervisord -c /app/docker/supervisord.conf"
 */
-void BackfillElevation(Coordinates& coordinates) {
+void BackfillElevation(Coordinates& coordinates, const LookupCache& cache) {
   if (coordinates.empty()) {
     return;
   }
   if (coordinates[0].alt) {
+    return;
+  }
+  if (!cache.empty()) {
+    for (Coordinate& coordinate : coordinates) {
+      coordinate.alt = cache.at(std::make_pair(coordinate.lat, coordinate.lon));
+    }
     return;
   }
   constexpr int batch_size = 1000;
@@ -297,6 +328,29 @@ double ComputeLength(const std::span<const Coordinates> linestrings,
     length += delta_lat + delta_lon;
   }
   return length;
+}
+
+double ToRadians(const double angle) {
+  return angle * (std::numbers::pi / 180);
+}
+
+// Computes the Haversine distance between two GPS locations in meters.
+// https://en.wikipedia.org/wiki/Haversine_formula
+double HaversineDistance(const Coordinate& lhs, const Coordinate& rhs) {
+  const double kEarthRadius = 6371;
+
+  const double delta_lat = ToRadians(rhs.lat - lhs.lat);
+  const double delta_lon = ToRadians(rhs.lon - lhs.lon);
+
+  const double lat1 = ToRadians(lhs.lat);
+  const double lat2 = ToRadians(rhs.lat);
+
+  const double a = pow(sin(delta_lat / 2), 2) +
+                   cos(lat1) * cos(lat2) * pow(sin(delta_lon / 2), 2);
+
+  const double c = 2 * atan2(sqrt(a), sqrt(1 - a));
+  const double d = kEarthRadius * c;
+  return d;
 }
 
 void StitchLinestrings(std::span<Coordinates> linestrings,
@@ -431,7 +485,8 @@ void ConvertFile(std::string_view input_file,
   std::mutex mutex;
   std::mutex cache_mutex;
   std::condition_variable busy;
-  Coordinates cache;
+//  Coordinates cache;
+  const LookupCache cache = LoadCache(output_dir);
 
   for (const tinyxml2::XMLElement* placemark =
            root->FirstChildElement("Placemark");
@@ -451,13 +506,13 @@ void ConvertFile(std::string_view input_file,
         Coordinates coordinates;
         const std::string name = ParseName(*placemark);
         ParseMultiGeometry(*placemark, coordinates, name);
-        BackfillElevation(coordinates);
+        BackfillElevation(coordinates, cache /*LookupCache()*/);
         WriteFile(name, coordinates, output_dir);
-
+        /*
         cache_mutex.lock();
         cache.insert(cache.end(), coordinates.begin(), coordinates.end());
         cache_mutex.unlock();
-
+        */
         std::osyncstream(boost::nowide::cout)
             << "  Wrote " << coordinates.size() << " coordinates for " << name
             << std::endl;
@@ -476,7 +531,7 @@ void ConvertFile(std::string_view input_file,
   io_service.stop();
   threads.join_all();
 
-  WriteCache(std::move(cache), output_dir);
+//  WriteCache(std::move(cache), output_dir);
 }
 
 void Main(std::string_view input_dir,

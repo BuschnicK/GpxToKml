@@ -334,8 +334,16 @@ double ToRadians(const double angle) {
   return angle * (std::numbers::pi / 180);
 }
 
+double ToDegrees(const double angle) {
+  return angle * (180 / std::numbers::pi);
+}
+
 // Computes the Haversine distance between two GPS locations in meters.
 // https://en.wikipedia.org/wiki/Haversine_formula
+// Validation example:
+// const double d = HaversineDistance(Coordinate{.lat = 38.898, .lon = -77.037},
+//                                    Coordinate{.lat = 48.858, .lon = 2.294});
+// 6161.6 km
 double HaversineDistance(const Coordinate& lhs, const Coordinate& rhs) {
   const double kEarthRadius = 6371;
 
@@ -350,7 +358,118 @@ double HaversineDistance(const Coordinate& lhs, const Coordinate& rhs) {
 
   const double c = 2 * atan2(sqrt(a), sqrt(1 - a));
   const double d = kEarthRadius * c;
-  return d;
+  return d * 1000;
+}
+
+// Validation example:
+// const double bearing = Bearing(Coordinate{.lat = 38.898, .lon = -77.037},
+//                                Coordinate{.lat = 48.858, .lon = 2.294});
+// 51.8° NE
+double Bearing(const Coordinate& lhs, const Coordinate& rhs) {
+  const double lat1 = ToRadians(lhs.lat);
+  const double lat2 = ToRadians(rhs.lat);
+  const double delta_lon = ToRadians(rhs.lon - lhs.lon);
+  const double x = sin(delta_lon) * cos(lat2);
+  const double y =
+      cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(delta_lon);
+  return std::fmod(ToDegrees(atan2(x, y)) + 360, 360);
+}
+
+// Computes the transition cost of moving from linestring "from" to "to".
+// A meter in distance is one cost unit. A 180° turn adds 200 points penalty.
+double TransitionCost(const Coordinates& from, const Coordinates& to) {
+  assert(from.size() >= 2);
+  assert(to.size() >= 2);
+  const Coordinate& start = to.front();
+  const Coordinate& end = from.back();
+  const double delta_elevation = start.alt - end.alt;
+  const double distance = HaversineDistance(start, end);
+  const double bearing_start = Bearing(to.front(), *(to.begin() + 1));
+  const double bearing_end = Bearing(*(from.rbegin() + 1), from.back());
+  const double delta_bearing =
+      abs(fmod((bearing_start - bearing_end + 180), 360) - 180);
+  return distance + abs(delta_elevation) + (delta_bearing / 180.0) * 200;
+}
+
+// Held-Karp Bitmask Dynamic Programming solution to the Asymmetric Open
+// Traveling Salesperson Problem. Should work well for up to ~20 track segments.
+std::vector<int> FindOptimalPath(const std::vector<double>& transition_costs) {
+  const int n = static_cast<int>(sqrt(transition_costs.size()));
+
+  const double kInfinity = std::numeric_limits<double>::infinity();
+  const int num_masks = 1 << n;
+  const int full_mask = num_masks - 1;
+
+  // Flat 1D arrays for cache locality: index = mask * n + last_node
+  std::vector<double> dp(static_cast<size_t>(num_masks) * n, kInfinity);
+  std::vector<int> parent(static_cast<size_t>(num_masks) * n, -1);
+
+  // Every track is a valid starting candidate with 0 initial cost
+  for (int i = 0; i < n; ++i) {
+    dp[(1 << i) * n + i] = 0.0;
+  }
+
+  for (int mask = 1; mask < num_masks; ++mask) {
+    const size_t base_idx = static_cast<size_t>(mask) * n;
+    for (int u = 0; u < n; ++u) {
+      if (!(mask & (1 << u))) {
+        continue;
+      }
+      const double curr_cost = dp[base_idx + u];
+      if (curr_cost == kInfinity) {
+        continue;
+      }
+
+      for (int v = 0; v < n; ++v) {
+        if (mask & (1 << v)) {
+          continue;
+        }
+        const double edge = transition_costs[u * n + v];
+        if (edge == kInfinity) {
+          continue;
+        }
+
+        const int next_mask = mask | (1 << v);
+        const size_t next_idx = static_cast<size_t>(next_mask) * n + v;
+        const double new_cost = curr_cost + edge;
+
+        if (new_cost < dp[next_idx]) {
+          dp[next_idx] = new_cost;
+          parent[next_idx] = u;
+        }
+      }
+    }
+  }
+
+  // Find optimal ending track
+  double min_total = kInfinity;
+  int last_node = -1;
+  const size_t full_base = static_cast<size_t>(full_mask) * n;
+  for (int i = 0; i < n; ++i) {
+    if (dp[full_base + i] < min_total) {
+      min_total = dp[full_base + i];
+      last_node = i;
+    }
+  }
+
+  if (last_node == -1 || min_total == kInfinity) {
+    throw std::invalid_argument("Couldn't find a solution!");
+  }
+
+  // Reconstruct path
+  std::vector<int> path;
+  path.reserve(n);
+  int curr_mask = full_mask;
+  int curr = last_node;
+  while (curr != -1) {
+    path.push_back(curr);
+    int prev = parent[static_cast<size_t>(curr_mask) * n + curr];
+    curr_mask ^= (1 << curr);
+    curr = prev;
+  }
+  std::reverse(path.begin(), path.end());
+
+  return path;
 }
 
 void StitchLinestrings(std::span<Coordinates> linestrings,
@@ -366,24 +485,25 @@ void StitchLinestrings(std::span<Coordinates> linestrings,
     return;
   }
 
-  // Algorithm: attempt all possible permutations of tracks (we assume a small
-  // number of them). Select the permutation with the smallest average distance
-  // from end to start points.
-  std::vector<int> path(linestrings.size());
-  double best_length = std::numeric_limits<double>::max();
-  for (int i = 0; i < path.size(); ++i) {
-    path[i] = i;
-  }
-  std::vector<int> best_path(path);
-  int num_checks = 0;
-  do {
-    const double length = ComputeLength(linestrings, path);
-    if (length < best_length) {
-      best_length = length;
-      best_path = path;
+  const int num_tracks = static_cast<int>(linestrings.size());
+  std::vector<double> transition_costs(num_tracks * num_tracks);
+  for (int i = 0; i < num_tracks; ++i) {
+    for (int j = 0; j < num_tracks; ++j) {
+      if (i == j) {
+        transition_costs[i * num_tracks +j] = std::numeric_limits<double>::max();
+        continue;
+      }
+      // We move from i -> j
+      const double transition_cost =
+          TransitionCost(linestrings[i], linestrings[j]);
+      transition_costs[i * num_tracks + j] = transition_cost;
     }
-  } while (std::next_permutation(path.begin(), path.end()) && ++num_checks < 1000);
-  for (int index : best_path) {
+  }
+
+  // At this point we have the cost matrix computed. Find the optimal path
+  // through it.
+  const std::vector<int> path = FindOptimalPath(transition_costs);
+  for (int index : path) {
     coordinates.insert(coordinates.end(),
                        std::make_move_iterator(linestrings[index].begin()),
                        std::make_move_iterator(linestrings[index].end()));

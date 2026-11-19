@@ -540,8 +540,10 @@ void ParseCoordinatesFromTrack(const tinyxml2::XMLElement& track,
 void ParseMultiGeometry(const tinyxml2::XMLElement& parent,
                         std::vector<Coordinates>& linestrings,
                         Coordinates& coordinates, const std::string& name) {
-  if (const tinyxml2::XMLElement* multigeometry =
-          parent.FirstChildElement("MultiGeometry")) {
+  for (const tinyxml2::XMLElement* multigeometry =
+          parent.FirstChildElement("MultiGeometry");
+       multigeometry != nullptr;
+       multigeometry = multigeometry->NextSiblingElement("MultiGeometry")) {
     ParseMultiGeometry(*multigeometry, linestrings, coordinates, name);
   }
   for (const tinyxml2::XMLElement* linestring =
@@ -608,8 +610,8 @@ void ConvertFile(std::string_view input_file,
   std::mutex mutex;
   std::mutex cache_mutex;
   std::condition_variable busy;
-//  Coordinates cache;
-  const LookupCache cache = LoadCache(output_dir);
+  Coordinates cache;
+//  const LookupCache cache = LoadCache(output_dir);
 
   for (const tinyxml2::XMLElement* placemark =
            root->FirstChildElement("Placemark");
@@ -631,13 +633,13 @@ void ConvertFile(std::string_view input_file,
         std::vector<Coordinates> linestrings;
         ParseMultiGeometry(*placemark, linestrings, coordinates, name);
         StitchLinestrings(linestrings, coordinates);
-//        BackfillElevation(coordinates, cache /*LookupCache()*/);
+        BackfillElevation(coordinates, /* cache */LookupCache());
         WriteFile(name, coordinates, output_dir);
-        /*
+
         cache_mutex.lock();
         cache.insert(cache.end(), coordinates.begin(), coordinates.end());
         cache_mutex.unlock();
-        */
+
         std::osyncstream(boost::nowide::cout)
             << "  Wrote " << coordinates.size() << " coordinates for " << name
             << std::endl;
@@ -656,7 +658,7 @@ void ConvertFile(std::string_view input_file,
   io_service.stop();
   threads.join_all();
 
-//  WriteCache(std::move(cache), output_dir);
+  WriteCache(std::move(cache), output_dir);
 }
 
 void Main(std::string_view input_dir,

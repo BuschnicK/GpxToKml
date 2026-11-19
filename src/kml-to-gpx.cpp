@@ -538,20 +538,20 @@ void ParseCoordinatesFromTrack(const tinyxml2::XMLElement& track,
 }
 
 void ParseMultiGeometry(const tinyxml2::XMLElement& parent,
+                        std::vector<Coordinates>& linestrings,
                         Coordinates& coordinates, const std::string& name) {
   if (const tinyxml2::XMLElement* multigeometry =
           parent.FirstChildElement("MultiGeometry")) {
-    ParseMultiGeometry(*multigeometry, coordinates, name);
+    ParseMultiGeometry(*multigeometry, linestrings, coordinates, name);
   }
-  std::vector<Coordinates> linestrings;
   for (const tinyxml2::XMLElement* linestring =
            parent.FirstChildElement("LineString");
        linestring != nullptr;
        linestring = linestring->NextSiblingElement("LineString")) {
-    linestrings.push_back(Coordinates());
-    ParseCoordinatesFromLinestring(*linestring, linestrings.back(), name);
+    Coordinates linestring_coordinates;
+    ParseCoordinatesFromLinestring(*linestring, linestring_coordinates, name);
+    linestrings.emplace_back(std::move(linestring_coordinates));
   }
-  StitchLinestrings(linestrings, coordinates);
   for (const tinyxml2::XMLElement* multitrack =
            parent.FirstChildElement("gx:MultiTrack");
        multitrack != nullptr;
@@ -573,8 +573,11 @@ void ParseMultiGeometry(const tinyxml2::XMLElement& parent,
 
 void ConvertFile(std::string_view input_file,
                  const boost::filesystem::path& output_dir) {
+  // This is necessary to avoid having to deal with TinyXML UTF conversions.
+  std::shared_ptr<FILE> file(boost::nowide::fopen(input_file.data(), "rb"),
+                             fclose);
   tinyxml2::XMLDocument xml_doc;
-  if (xml_doc.LoadFile(input_file.data()) != tinyxml2::XML_SUCCESS) {
+  if (xml_doc.LoadFile(file.get()) != tinyxml2::XML_SUCCESS) {
     throw std::invalid_argument(boost::str(
         boost::format("Failed reading XML file %s") % xml_doc.ErrorStr()));
   }
@@ -625,8 +628,10 @@ void ConvertFile(std::string_view input_file,
       try {
         Coordinates coordinates;
         const std::string name = ParseName(*placemark);
-        ParseMultiGeometry(*placemark, coordinates, name);
-        BackfillElevation(coordinates, cache /*LookupCache()*/);
+        std::vector<Coordinates> linestrings;
+        ParseMultiGeometry(*placemark, linestrings, coordinates, name);
+        StitchLinestrings(linestrings, coordinates);
+//        BackfillElevation(coordinates, cache /*LookupCache()*/);
         WriteFile(name, coordinates, output_dir);
         /*
         cache_mutex.lock();

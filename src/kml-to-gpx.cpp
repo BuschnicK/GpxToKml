@@ -265,21 +265,21 @@ void BackfillElevation(Coordinates& coordinates, const LookupCache& cache) {
     }
     return;
   }
-  constexpr int batch_size = 1000;
-  for (int batch = 0; batch < coordinates.size() / batch_size + 1; ++batch) {
+  constexpr int kBatchSize = 512;
+  for (int batch = 0; batch < coordinates.size() / kBatchSize + 1; ++batch) {
     for (int retry = 0;; ++retry) {
       try {
         const std::span<Coordinate> coordinates_batch(
-            coordinates.begin() + batch * batch_size,
+            coordinates.begin() + batch * kBatchSize,
             coordinates.begin() +
-                std::min<size_t>((batch + 1) * batch_size, coordinates.size()));
+                std::min<size_t>((batch + 1) * kBatchSize, coordinates.size()));
         const std::string json_string = ReadElevation(coordinates_batch);
         AnnotateElevation(json_string, coordinates_batch);
         break;
       } catch (const std::exception& error) {
         std::osyncstream(boost::nowide::cerr)
             << "Retryable error (" << retry << "): " << error.what() << std::endl;
-        if (retry > 20) {
+        if (retry > 50) {
           throw;
         }
         Sleep(5000 + (rand() % 5000));
@@ -633,7 +633,7 @@ void ConvertFile(std::string_view input_file,
         std::vector<Coordinates> linestrings;
         ParseMultiGeometry(*placemark, linestrings, coordinates, name);
         StitchLinestrings(linestrings, coordinates);
-        BackfillElevation(coordinates, /* cache */LookupCache());
+        BackfillElevation(coordinates, /*cache*/ LookupCache());
         WriteFile(name, coordinates, output_dir);
 
         cache_mutex.lock();
